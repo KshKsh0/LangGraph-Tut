@@ -5,12 +5,13 @@ from pydantic import BaseModel, Field
 
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_core.documents import Document
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.vectorstores import InMemoryVectorStore
 
 from langgraph.graph import StateGraph, START, END, add_messages
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt import ToolNode
+from langgraph.types import Command, interrupt
 
 from helpers.CodingFuncitons import (
     list_files,
@@ -89,6 +90,14 @@ CODE_TOOLS = [
 ]
 
 
+# Tools that require human approval before execution.
+SENSITIVE_TOOLS = {
+    "write_file",
+    "replace_in_file",
+    "run_python_tests",
+}
+
+
 # =========================================================
 # Language models
 # =========================================================
@@ -155,10 +164,13 @@ def classify_intent(state: State):
                 "role": "system",
                 "content": (
                     "Classify the user's request into exactly one category:\n\n"
+
                     "chat: Casual conversation or a general question that "
                     "does not require project files.\n\n"
+
                     "knowledge: A question that should be answered using "
                     "the local knowledge base.\n\n"
+
                     "code: A request to read, create, modify, debug, inspect, "
                     "or test code and project files."
                 ),
@@ -185,7 +197,9 @@ def classify_intent(state: State):
 # =========================================================
 
 def prompt_llm_chat(state: State):
-    """Handle normal conversation."""
+    """
+    Handle normal conversation.
+    """
 
     messages = [
         {
@@ -210,7 +224,9 @@ def prompt_llm_chat(state: State):
 # =========================================================
 
 def prompt_llm_rag(state: State):
-    """Retrieve relevant documents and answer from them."""
+    """
+    Retrieve relevant documents and answer from them.
+    """
 
     query = state["messages"][-1].content
 
@@ -231,8 +247,10 @@ def prompt_llm_rag(state: State):
                 "You are a retrieval-based assistant.\n"
                 "Answer the question using only the supplied context.\n"
                 "Do not use outside knowledge.\n"
+
                 "If the context does not clearly contain the answer, say:\n"
                 "\"I don't know based on my knowledge base.\"\n\n"
+
                 f"Context:\n{context}"
             ),
         },
@@ -253,7 +271,8 @@ def prompt_llm_rag(state: State):
 def prompt_llm_code(state: State):
     """
     Let the coding model inspect the conversation and either:
-    1. Request a coding tool.
+
+    1. Request one or more coding tools.
     2. Return a final answer.
     """
 
@@ -278,6 +297,111 @@ def prompt_llm_code(state: State):
 
 
 # =========================================================
+# Human-in-the-loop node
+# =========================================================
+
+def human_review(
+    state: State,
+) -> Command[
+    Literal[
+        "coding_tools",
+        "coding_agent",
+    ]
+]:
+    """
+    Pause execution and ask the human whether sensitive
+    coding tool calls should be executed.
+
+    approve:
+        Continue to ToolNode.
+
+    reject:
+        Add ToolMessages explaining that the calls were rejected
+        and return control to the coding agent.
+    """
+
+    last_message = state["messages"][-1]
+
+    tool_calls = last_message.tool_calls
+
+    # interrupt() pauses the graph here.
+    # When the graph is resumed using Command(resume=...),
+    # that resume value becomes the return value of interrupt().
+    decision = interrupt(
+        {
+            "question": (
+                "The coding agent wants to execute "
+                "one or more sensitive tools."
+            ),
+            "tool_calls": [
+                {
+                    "name": tool_call["name"],
+                    "args": tool_call["args"],
+                }
+                for tool_call in tool_calls
+            ],
+        }
+    )
+
+    action = decision.get("action")
+
+    # -----------------------------------------------------
+    # APPROVED
+    # -----------------------------------------------------
+
+    if action == "approve":
+
+        print(
+            "[HUMAN REVIEW] Tool call approved."
+        )
+
+        return Command(
+            goto="coding_tools"
+        )
+
+    # -----------------------------------------------------
+    # REJECTED
+    # -----------------------------------------------------
+
+    feedback = decision.get(
+        "feedback",
+        "The user rejected the requested action.",
+    )
+
+    print(
+        "[HUMAN REVIEW] Tool call rejected."
+    )
+
+    # The AIMessage already contains tool calls.
+    #
+    # Every tool call needs a corresponding ToolMessage
+    # before sending the conversation back to the LLM.
+    #
+    # Instead of executing the tools, we create ToolMessages
+    # explaining that the human rejected them.
+    tool_messages = []
+
+    for tool_call in tool_calls:
+
+        tool_messages.append(
+            ToolMessage(
+                content=(
+                    "The human rejected this tool call. "
+                    f"Human feedback: {feedback}"
+                ),
+                tool_call_id=tool_call["id"],
+            )
+        )
+
+    return Command(
+        update={
+            "messages": tool_messages,
+        },
+        goto="coding_agent",
+    )
+
+
+# =========================================================
 # Routing functions
 # =========================================================
 
@@ -288,9 +412,13 @@ def route_by_intent(
     "rag_agent",
     "coding_agent",
 ]:
-    """Route the request according to its classified intent."""
+    """
+    Route the request according to its classified intent.
+    """
 
-    intent = state.get("message_intent")
+    intent = state.get(
+        "message_intent"
+    )
 
     routes = {
         "chat": "chat_agent",
@@ -308,12 +436,20 @@ def route_after_code_agent(
     state: State,
 ) -> Literal[
     "coding_tools",
+    "human_review",
     "__end__",
 ]:
     """
-    If the coding model requested a tool, go to coding_tools.
+    Decide what happens after the coding agent.
 
-    If it returned a normal answer, finish the graph.
+    No tool calls
+        -> END
+
+    Sensitive tool call
+        -> human_review
+
+    Only safe tool calls
+        -> coding_tools
     """
 
     last_message = state["messages"][-1]
@@ -324,10 +460,26 @@ def route_after_code_agent(
         None,
     )
 
-    if tool_calls:
-        return "coding_tools"
+    # No tool calls means the agent has finished.
+    if not tool_calls:
+        return END
 
-    return END
+    # Check whether any requested tool requires approval.
+    for tool_call in tool_calls:
+
+        tool_name = tool_call["name"]
+
+        if tool_name in SENSITIVE_TOOLS:
+
+            print(
+                "[HITL REQUIRED]",
+                tool_name,
+            )
+
+            return "human_review"
+
+    # Safe tools can execute automatically.
+    return "coding_tools"
 
 
 # =========================================================
@@ -337,7 +489,10 @@ def route_after_code_agent(
 graph_builder = StateGraph(State)
 
 
-# Add normal nodes.
+# ---------------------------------------------------------
+# Add nodes
+# ---------------------------------------------------------
+
 graph_builder.add_node(
     "classifier",
     classify_intent,
@@ -358,22 +513,33 @@ graph_builder.add_node(
     prompt_llm_code,
 )
 
+graph_builder.add_node(
+    "human_review",
+    human_review,
+)
 
-# ToolNode executes tool calls produced by the coding model.
+
+# ToolNode executes tool calls generated by the coding LLM.
 graph_builder.add_node(
     "coding_tools",
     ToolNode(CODE_TOOLS),
 )
 
 
-# Start every request by classifying it.
+# ---------------------------------------------------------
+# START -> classifier
+# ---------------------------------------------------------
+
 graph_builder.add_edge(
     START,
     "classifier",
 )
 
 
-# Route from the classifier to the selected agent.
+# ---------------------------------------------------------
+# classifier -> selected agent
+# ---------------------------------------------------------
+
 graph_builder.add_conditional_edges(
     "classifier",
     route_by_intent,
@@ -385,7 +551,10 @@ graph_builder.add_conditional_edges(
 )
 
 
-# Chat and RAG finish after one response.
+# ---------------------------------------------------------
+# Chat and RAG finish immediately
+# ---------------------------------------------------------
+
 graph_builder.add_edge(
     "chat_agent",
     END,
@@ -397,22 +566,44 @@ graph_builder.add_edge(
 )
 
 
-# Coding agent either calls a tool or finishes.
+# ---------------------------------------------------------
+# Coding-agent routing
+# ---------------------------------------------------------
+
 graph_builder.add_conditional_edges(
     "coding_agent",
     route_after_code_agent,
     {
         "coding_tools": "coding_tools",
+        "human_review": "human_review",
         END: END,
     },
 )
 
 
-# After executing a tool, return the result to the coding agent.
+# ---------------------------------------------------------
+# Tool execution -> coding agent
+# ---------------------------------------------------------
+
 graph_builder.add_edge(
     "coding_tools",
     "coding_agent",
 )
+
+
+# Notice:
+#
+# human_review does NOT need a static edge.
+#
+# It returns:
+#
+# Command(goto="coding_tools")
+#
+# or:
+#
+# Command(goto="coding_agent")
+#
+# depending on the human's decision.
 
 
 # =========================================================
@@ -426,8 +617,18 @@ graph = graph_builder.compile(
 )
 
 
-# Calling uuid.uuid4() creates a real unique identifier.
-thread_id = str(uuid.uuid4())
+# =========================================================
+# Conversation thread
+# =========================================================
+
+# A unique thread ID identifies this conversation.
+#
+# IMPORTANT:
+# The same thread_id must be used when resuming
+# an interrupted graph.
+thread_id = str(
+    uuid.uuid4()
+)
 
 config = {
     "configurable": {
@@ -437,15 +638,193 @@ config = {
 
 
 # =========================================================
+# Helper: print final assistant message
+# =========================================================
+
+def print_final_message(result):
+    """
+    Print the final message returned by the graph.
+    """
+
+    final_message = result[
+        "messages"
+    ][-1]
+
+    final_content = final_message.content
+
+    print("\nAssistant:")
+
+    if isinstance(
+        final_content,
+        str,
+    ):
+        print(
+            final_content
+        )
+
+    elif isinstance(
+        final_content,
+        list,
+    ):
+
+        # Some models may return structured
+        # content blocks.
+        for block in final_content:
+
+            if isinstance(
+                block,
+                dict,
+            ):
+                print(
+                    block.get(
+                        "text",
+                        str(block),
+                    )
+                )
+
+            else:
+                print(
+                    block
+                )
+
+    else:
+        print(
+            str(final_content)
+        )
+
+
+# =========================================================
+# Helper: handle human approval
+# =========================================================
+
+def get_human_decision(interrupt_data):
+    """
+    Display the proposed sensitive tool calls
+    and collect approval/rejection from the user.
+
+    Returns a Command(resume=...) object.
+    """
+
+    print("\n" + "=" * 50)
+    print("HUMAN APPROVAL REQUIRED")
+    print("=" * 50)
+
+    question = interrupt_data.get(
+        "question",
+        "Approve this action?",
+    )
+
+    print(
+        f"\n{question}"
+    )
+
+    tool_calls = interrupt_data.get(
+        "tool_calls",
+        [],
+    )
+
+    for index, tool_call in enumerate(
+        tool_calls,
+        start=1,
+    ):
+
+        print(
+            f"\nTool #{index}"
+        )
+
+        print(
+            f"Name: {tool_call['name']}"
+        )
+
+        print(
+            "Arguments:"
+        )
+
+        print(
+            tool_call["args"]
+        )
+
+    print(
+        "\n" + "=" * 50
+    )
+
+    while True:
+
+        approval = input(
+            "Approve tool execution? [y/n]: "
+        ).strip().lower()
+
+        # -------------------------------------------------
+        # APPROVE
+        # -------------------------------------------------
+
+        if approval in {
+            "y",
+            "yes",
+        }:
+
+            return Command(
+                resume={
+                    "action": "approve"
+                }
+            )
+
+        # -------------------------------------------------
+        # REJECT
+        # -------------------------------------------------
+
+        if approval in {
+            "n",
+            "no",
+        }:
+
+            feedback = input(
+                "Reason / feedback: "
+            ).strip()
+
+            if not feedback:
+                feedback = (
+                    "The user rejected the requested action."
+                )
+
+            return Command(
+                resume={
+                    "action": "reject",
+                    "feedback": feedback,
+                }
+            )
+
+        print(
+            "Please enter 'y' or 'n'."
+        )
+
+
+# =========================================================
 # Terminal chat loop
 # =========================================================
 
 def main():
-    print("Agent started.")
-    print("Type 'exit' or 'quit' to stop.")
+
+    print(
+        "Agent started."
+    )
+
+    print(
+        "Type 'exit' or 'quit' to stop."
+    )
+
+    print(
+        f"Thread ID: {thread_id}"
+    )
 
     while True:
+
         try:
+
+            # -------------------------------------------------
+            # Get user message
+            # -------------------------------------------------
+
             user_message = input(
                 "\nEnter message: "
             ).strip()
@@ -457,57 +836,114 @@ def main():
                 "exit",
                 "quit",
             }:
-                print("Goodbye.")
+                print(
+                    "Goodbye."
+                )
                 break
 
-            result = graph.invoke(
-                {
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": user_message,
-                        }
-                    ],
-                    "message_intent": None,
-                },
-                config=config,
-            )
 
-            final_message = result["messages"][-1]
-            final_content = final_message.content
+            # -------------------------------------------------
+            # Initial graph input
+            # -------------------------------------------------
 
-            print("\nAssistant:")
+            graph_input = {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": user_message,
+                    }
+                ],
+                "message_intent": None,
+            }
 
-            if isinstance(final_content, str):
-                print(final_content)
 
-            elif isinstance(final_content, list):
-                # Some chat models return structured content blocks.
-                for block in final_content:
-                    if isinstance(block, dict):
-                        print(
-                            block.get(
-                                "text",
-                                str(block),
-                            )
-                        )
-                    else:
-                        print(block)
+            # -------------------------------------------------
+            # Run graph
+            #
+            # This loop is necessary because the graph may
+            # pause multiple times for human approval.
+            # -------------------------------------------------
 
-            else:
-                print(str(final_content))
+            while True:
+
+                result = graph.invoke(
+                    graph_input,
+                    config=config,
+                )
+
+
+                # ---------------------------------------------
+                # Check whether the graph was interrupted
+                # ---------------------------------------------
+
+                interrupts = result.get(
+                    "__interrupt__",
+                    [],
+                )
+
+
+                # ---------------------------------------------
+                # No interrupt -> graph finished
+                # ---------------------------------------------
+
+                if not interrupts:
+
+                    print_final_message(
+                        result
+                    )
+
+                    break
+
+
+                # ---------------------------------------------
+                # Human-in-the-loop interrupt
+                # ---------------------------------------------
+
+                interrupt_data = (
+                    interrupts[0].value
+                )
+
+
+                # Ask human for approval.
+                resume_command = (
+                    get_human_decision(
+                        interrupt_data
+                    )
+                )
+
+
+                # IMPORTANT:
+                #
+                # On the next graph.invoke(), we do NOT send
+                # the original user message again.
+                #
+                # We send Command(resume=...).
+                #
+                # The same config/thread_id is reused so
+                # LangGraph resumes the paused checkpoint.
+                graph_input = resume_command
+
 
         except KeyboardInterrupt:
-            print("\nGoodbye.")
+
+            print(
+                "\nGoodbye."
+            )
+
             break
 
+
         except Exception as error:
+
             print(
                 "\nApplication error:"
             )
+
             print(
                 f"{type(error).__name__}: {error}"
             )
+
+
 
 
 if __name__ == "__main__":
